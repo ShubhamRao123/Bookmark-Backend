@@ -22,19 +22,19 @@ router.post("/signup", async (req, res) => {
     }
 
     // Check if user already exists
-    const isUserExist = await User.findOne({ email });
+    const isUserExist = await User.exists({ email });
     if (isUserExist) {
       return res.status(400).json({ message: "Email has already been taken" });
     }
 
     // Hash the password and create a new user
-    const hashedPassword = bcrypt.hashSync(password, 10);
-    const newUser = await new User({
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const newUser = await User.create({
       email,
       password: hashedPassword,
       name,
       phone,
-    }).save();
+    });
 
     // Generate a JWT token
     const token = jwt.sign({ email }, JWT_SECRET);
@@ -50,7 +50,9 @@ router.post("/signup", async (req, res) => {
 router.post("/signin", async (req, res) => {
   try {
     const { email, password } = req.body;
-    const user = await User.findOne({ email }); // Find the user by email
+    const user = await User.findOne({ email })
+      .select("_id name email phone password")
+      .lean(); // Find the user by email
 
     if (!user) {
       return res.status(400).json({ message: "Invalid email or password" });
@@ -88,21 +90,21 @@ router.put("/update", async (req, res) => {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
-    const userId = decoded.email; // Assuming the token contains the email
+    const updates = {};
+    if (name) updates.name = name;
+    if (email) updates.email = email;
+    if (phone) updates.phone = phone;
 
-    // Find user and update
-    const user = await User.findOne({ email: userId });
+    const userExists = Object.keys(updates).length
+      ? (await User.updateOne(
+          { email: decoded.email },
+          { $set: updates }
+        )).matchedCount
+      : await User.exists({ email: decoded.email });
 
-    if (!user) {
+    if (!userExists) {
       return res.status(404).json({ message: "User not found" });
     }
-
-    // Update user fields
-    user.name = name || user.name;
-    user.email = email || user.email;
-    user.phone = phone || user.phone;
-
-    await user.save(); // Save the updated user
 
     return res.status(200).json({ message: "User updated successfully" });
   } catch (error) {
@@ -150,7 +152,9 @@ router.get("/profile", async (req, res) => {
     const userEmail = decoded.email; // Extract email from token
 
     // Fetch user from database
-    const user = await User.findOne({ email: userEmail });
+    const user = await User.findOne({ email: userEmail })
+      .select("name email phone")
+      .lean();
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
