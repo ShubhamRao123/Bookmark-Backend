@@ -5,13 +5,19 @@ const User = require("../schema/user.schema");
 const shortid = require("shortid");
 require("dotenv").config();
 const device = require("express-device");
-router.use(device.capture());
 
 // 📌 1️⃣ Create a Short Link
 
 router.post("/create", async (req, res) => {
   try {
-    const { userId, originalUrl, expiresIn, expiresAt, remarks } = req.body;
+    const {
+      userId,
+      originalUrl,
+      expiresIn,
+      expiresAt,
+      reminderAt,
+      remarks,
+    } = req.body;
 
     // Check if originalUrl is provided
     if (!originalUrl) {
@@ -21,6 +27,17 @@ router.post("/create", async (req, res) => {
     // Check if userId is provided
     if (!userId) {
       return res.status(400).json({ message: "User ID is required" });
+    }
+
+    const hasReminder = reminderAt !== undefined && reminderAt !== null && reminderAt !== "";
+    const reminderDate = hasReminder ? new Date(reminderAt) : null;
+    if (
+      hasReminder &&
+      (!Number.isFinite(reminderDate.getTime()) || reminderDate <= new Date())
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Reminder must be set to a future date and time" });
     }
 
     const shortCode = shortid.generate().slice(0, 8); // Generate a 6-8 character unique hash
@@ -42,6 +59,8 @@ router.post("/create", async (req, res) => {
       shortCode,
       shortUrl,
       expiresAt: expirationDate,
+      reminderAt: reminderDate,
+      reminderStatus: reminderDate ? "pending" : undefined,
       remarks,
     });
 
@@ -49,6 +68,7 @@ router.post("/create", async (req, res) => {
       message: "Short link created successfully",
       shortUrl,
       expiresAt: expirationDate || "Lifetime",
+      reminderAt: reminderDate,
     });
   } catch (error) {
     console.error("Error creating short link:", error);
@@ -58,11 +78,13 @@ router.post("/create", async (req, res) => {
 
 // 📌 2️⃣ Redirect to Original URL
 
-router.get("/:shortCode", async (req, res) => {
+router.get("/:shortCode", device.capture(), async (req, res) => {
   try {
     const { shortCode } = req.params;
 
-    const link = await ShortLink.findOne({ shortCode });
+    const link = await ShortLink.findOne({ shortCode })
+      .select("userId originalUrl shortCode shortUrl expiresAt remarks")
+      .lean();
     if (!link) {
       return res.status(404).json({ message: "Short link not found" });
     }
@@ -72,9 +94,6 @@ router.get("/:shortCode", async (req, res) => {
       return res.status(410).json({ message: "This link has expired" });
     }
 
-    // Increment the link's click count
-    link.clicks += 1;
-
     // Get user details (device info, IP, etc.)
     // const ipAddress = req.ip || req.connection.remoteAddress;
     const ipAddress =
@@ -82,24 +101,45 @@ router.get("/:shortCode", async (req, res) => {
     const userDevice = req.headers["user-agent"];
     const deviceType = req.device.type || "Unknown"; // Get device type using express-device
 
-    // Store response details in the ShortLink model
-    link.responses.push({
-      createdAt: new Date(),
-      shortCode: link.shortCode,
-      shortUrl: link.shortUrl,
-      originalUrl: link.originalUrl,
-      remarks: link.remarks,
-      clicks: link.clicks,
-      ipAddress,
-      userDevice,
-      device: deviceType,
-    });
+    const clickCount = { $add: [{ $ifNull: ["$clicks", 0] }, 1] };
+    const response = {
+      createdAt: "$$NOW",
+      shortCode: "$shortCode",
+      shortUrl: "$shortUrl",
+      originalUrl: "$originalUrl",
+      remarks: "$remarks",
+      clicks: clickCount,
+      device: { $literal: deviceType },
+    };
+    if (ipAddress !== undefined) {
+      response.ipAddress = { $literal: ipAddress };
+    }
+    if (userDevice !== undefined) {
+      response.userDevice = { $literal: userDevice };
+    }
 
-    // Save the updated link
-    await link.save();
+    // Update only the click fields so the full response history is not loaded.
+    const clickUpdate = await ShortLink.updateOne(
+      { _id: link._id },
+      [
+        {
+          $set: {
+            clicks: clickCount,
+            responses: {
+              $concatArrays: [{ $ifNull: ["$responses", []] }, [response]],
+            },
+          },
+        },
+      ]
+    );
+    if (!clickUpdate.matchedCount) {
+      throw new Error("Short link was deleted before its click was recorded");
+    }
 
     // Update User Clicks Data
-    const user = await User.findOne({ _id: link.userId });
+    const user = await User.findById(link.userId).select(
+      "totalClicks dailyClicks devices"
+    );
     if (user) {
       // Increment total clicks
       user.totalClicks += 1;
@@ -147,7 +187,7 @@ router.get("/short-links/:userId", async (req, res) => {
     const { userId } = req.params;
 
     // Fetch all short links for the given userId
-    const shortLinks = await ShortLink.find({ userId });
+    const shortLinks = await ShortLink.find({ userId }).lean();
 
     res.status(200).json({ shortLinks });
   } catch (error) {
@@ -161,11 +201,33 @@ router.get("/short-links/:userId", async (req, res) => {
 router.put("/update/:shortCode", async (req, res) => {
   try {
     const { shortCode } = req.params;
-    const { originalUrl, expiresIn, expiresAt, remarks } = req.body;
+    const { originalUrl, expiresIn, expiresAt, reminderAt, remarks } =
+      req.body;
+    const hasReminderAt = Object.prototype.hasOwnProperty.call(
+      req.body,
+      "reminderAt"
+    );
 
     // Check if at least one parameter is provided to update
-    if (!originalUrl && !expiresIn && !expiresAt && !remarks) {
+    if (
+      !originalUrl &&
+      !expiresIn &&
+      !Object.prototype.hasOwnProperty.call(req.body, "expiresAt") &&
+      !hasReminderAt &&
+      !Object.prototype.hasOwnProperty.call(req.body, "remarks")
+    ) {
       return res.status(400).json({ message: "No data to update" });
+    }
+
+    const hasReminder = reminderAt !== undefined && reminderAt !== null && reminderAt !== "";
+    const reminderDate = hasReminder ? new Date(reminderAt) : null;
+    if (
+      hasReminder &&
+      (!Number.isFinite(reminderDate.getTime()) || reminderDate <= new Date())
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Reminder must be set to a future date and time" });
     }
 
     // Find the existing short link by shortCode
@@ -182,12 +244,19 @@ router.put("/update/:shortCode", async (req, res) => {
 
     if (expiresIn) {
       link.expiresAt = new Date(Date.now() + expiresIn * 60000); // Calculate expiration from minutes
-    } else if (expiresAt) {
-      link.expiresAt = new Date(expiresAt); // Use provided expiration date
+    } else if (Object.prototype.hasOwnProperty.call(req.body, "expiresAt")) {
+      link.expiresAt = expiresAt ? new Date(expiresAt) : null;
     }
 
-    if (remarks) {
+    if (Object.prototype.hasOwnProperty.call(req.body, "remarks")) {
       link.remarks = remarks;
+    }
+
+    if (hasReminderAt) {
+      link.reminderAt = reminderDate;
+      link.reminderStatus = reminderDate ? "pending" : undefined;
+      link.reminderClaimedAt = undefined;
+      link.reminderSentAt = undefined;
     }
 
     // Save the updated link
@@ -198,6 +267,8 @@ router.put("/update/:shortCode", async (req, res) => {
       shortUrl: link.shortUrl, // Return the unchanged short URL
       originalUrl: link.originalUrl,
       expiresAt: link.expiresAt || "Lifetime",
+      reminderAt: link.reminderAt || null,
+      reminderStatus: link.reminderStatus || null,
       remarks: link.remarks || "No remarks",
     });
   } catch (error) {
@@ -240,7 +311,8 @@ router.get("/", async (req, res) => {
     })
       .sort({ createdAt: -1 })
       .skip(offset)
-      .limit(limit);
+      .limit(limit)
+      .lean();
 
     return res.status(200).json(shortLinks);
   } catch (error) {
@@ -255,7 +327,9 @@ router.get("/:shortCode/responses", async (req, res) => {
     const { shortCode } = req.params;
 
     // Find the short link by shortCode
-    const link = await ShortLink.findOne({ shortCode });
+    const link = await ShortLink.findOne({ shortCode })
+      .select("responses")
+      .lean();
 
     if (!link) {
       return res.status(404).json({ message: "Short link not found" });
@@ -278,7 +352,9 @@ router.get("/analytics/:userId", async (req, res) => {
     const { userId } = req.params;
 
     // Fetch user details
-    const user = await User.findById(userId);
+    const user = await User.findById(userId)
+      .select("totalClicks dailyClicks devices")
+      .lean();
 
     if (!user) {
       return res.status(404).json({ message: "User not found" });
